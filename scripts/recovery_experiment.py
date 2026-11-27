@@ -9,9 +9,10 @@ import mne
 import numpy as np
 import pandas as pd
 
-from evaluate_window_quality import fit_rankers, load_windows, patient_features, score_windows
+from evaluate_window_quality import fit_rankers, load_windows, make_design, score_windows
 from prepare_recovery_data import read_clinical
 from stroke_qafusion.recovery_prediction import EEG, FNIRS, JOINT, SCALES, EndpointRegressor
+from stroke_qafusion.recovery_prediction import PrecisionFusion
 
 
 # 下列岭回归对照共用患者、预测时点和岭惩罚强度。
@@ -39,12 +40,6 @@ def signal_coverage(windows, subjects):
     return pd.concat(coverage, axis=1)
 
 
-def make_design(response, scales, weighting):
-    signals = patient_features(response, weighting) if not response.empty else pd.DataFrame()
-    signals = signals.reindex(columns=EEG + FNIRS).replace([np.inf, -np.inf], np.nan)
-    return scales[SCALES].astype(float).join(signals, validate="one_to_one")
-
-
 def joint_available(design):
     """每种模态至少有一个经过局部质量加权后仍有效的患者级特征。"""
     return design[EEG].notna().any(axis=1) & design[FNIRS].notna().any(axis=1)
@@ -64,7 +59,8 @@ def neural_backend():
     return neural_recovery
 
 
-def cross_validate(windows, clinical, *, cnn_epochs=None, seed=42, attention_frames=None):
+def cross_validate(windows, clinical, *, cnn_epochs=None, seed=42, attention_frames=None,
+                   hybrid_selections=None, primary="cnn-transformer-hybrid"):
     neural = neural_backend() if cnn_epochs is not None else None
     outcome = clinical.fma_ue_after
     records = []
@@ -93,6 +89,8 @@ def cross_validate(windows, clinical, *, cnn_epochs=None, seed=42, attention_fra
             test = neural.patient_batch(response, clinical.loc[[held_out], SCALES])
             changes = outcome.loc[train_ids] - clinical.loc[train_ids, "fma_ue_before"]
             can_predict = train.available.any().item() and test.available.any().item()
+            base_cnn = pd.Series(np.nan, index=test.baseline.index)
+            held_attention = None
             for method, prior_mode in (
                 ("cnn_transformer", "local"),
                 ("cnn_transformer_no_quality_bias", "none"),
@@ -109,8 +107,21 @@ def cross_validate(windows, clinical, *, cnn_epochs=None, seed=42, attention_fra
                     network, test, prior_mode=prior_mode
                 )
                 estimates[method] = float(predicted.at[held_out])
-                if prior_mode == "local" and attention_frames is not None:
-                    attention_frames.append(attention)
+                if prior_mode == "local":
+                    base_cnn, held_attention = predicted, attention
+            if hybrid_selections is not None:
+                from precision_validation import precision_fold
+
+                extra, routes, setting, held_attention = precision_fold(
+                    windows[windows.subject_id.isin(train_ids)], clinical.loc[train_ids],
+                    designs["local"], train, test, base_cnn, held_attention, cnn_epochs, seed,
+                    primary,
+                )
+                estimates.update(extra)
+                sources.update(routes)
+                hybrid_selections.append({"subject_id": held_out, **setting})
+            if attention_frames is not None and held_attention is not None:
+                attention_frames.append(held_attention)
         actual = float(outcome.at[held_out])
         for method, predicted in estimates.items():
             records.append(
@@ -169,6 +180,19 @@ def summarize(predictions, seed):
                 "mean_gain",
             )
         )
+    if "cnn_transformer_hybrid" in errors:
+        pairs.extend(
+            ("cnn_transformer_hybrid", ref) for ref in (
+                "cnn_transformer", "cnn_transformer_selected_epochs", "cnn_transformer_fixed_blend",
+                "physiology_ridge", "hybrid_scales_only", "scales_curve", "scales_only",
+                "mean_gain",
+            )
+        )
+        pairs.extend(
+            ("cnn_transformer_tuned", ref) for ref in (
+                "cnn_transformer", "cnn_transformer_hybrid", "tuned_scales_only", "scales_only",
+            )
+        )
     for model, reference in pairs:
         gain = (errors[reference] - errors[model]).to_numpy()
         lower, upper = np.quantile(gain[samples].mean(axis=1), [0.025, 0.975])
@@ -187,8 +211,14 @@ def summarize(predictions, seed):
 
 
 def fit(args):
-    use_cnn = args.architecture == "cnn-transformer"
+    hybrid = args.architecture == "cnn-transformer-hybrid"
+    tuned = args.architecture == "cnn-transformer-tuned"
+    nested = hybrid or tuned
+    use_cnn = nested or args.architecture == "cnn-transformer"
     neural = neural_backend() if use_cnn else None
+    network_seed = getattr(args, "network_seed", None)
+    if network_seed is None:
+        network_seed = args.seed
     if use_cnn and args.epochs < 1:
         raise ValueError("--epochs 至少为 1")
     clinical = read_clinical(args.scales).set_index("subject_id")
@@ -211,37 +241,56 @@ def fit(args):
         raise ValueError(f"同时具有入组双量表、末次 FMA 和配对信号的患者仅 {len(clinical)} 名")
     windows = windows[windows.subject_id.isin(clinical.index)]
     attention_frames = []
+    selections = [] if nested else None
     predictions = cross_validate(
         windows,
         clinical,
         cnn_epochs=args.epochs if use_cnn else None,
-        seed=args.seed,
+        seed=network_seed,
         attention_frames=attention_frames,
+        hybrid_selections=selections,
+        primary=args.architecture,
     )
     metrics, comparisons = summarize(predictions, args.seed)
 
     rankers = fit_rankers(windows)
     response = score_windows(windows, rankers)
-    scale_model = EndpointRegressor().fit(clinical[SCALES], clinical.fma_ue_after)
     bundle = {
-        "version": 2 if use_cnn else 1,
+        "version": 3 if nested else (2 if use_cnn else 1),
         "architecture": args.architecture,
         "rankers": rankers,
-        "scales": scale_model,
         "max_session": args.max_session,
         "seed": args.seed,
     }
+    epochs = args.epochs if use_cnn else None
+    if nested:
+        from precision_validation import CNN_WEIGHTS, INNER_SPLIT_SEED, epoch_grid, select_setting
+
+        setting = select_setting(windows, clinical, epochs, network_seed)
+        epochs = setting["cnn_only_epochs"] if tuned else setting["epochs"]
+        bundle["setting"] = setting
+        if hybrid:
+            bundle["precision"] = PrecisionFusion().fit(
+                make_design(response, clinical, "local"), clinical.fma_ue_after
+            )
+        else:
+            bundle["scales"] = EndpointRegressor().fit(
+                PrecisionFusion.clinical_features(clinical), clinical.fma_ue_after
+            )
+    else:
+        bundle["scales"] = EndpointRegressor().fit(clinical[SCALES], clinical.fma_ue_after)
     if use_cnn:
+        bundle["network_seed"] = network_seed
         batch = neural.patient_batch(response, clinical[SCALES])
-        network = neural.fit_transformer(
-            batch,
-            clinical.fma_ue_after - clinical.fma_ue_before,
-            epochs=args.epochs,
-            seed=args.seed,
-        )
-        bundle["cnn_state"] = {
-            name: tensor.cpu().numpy() for name, tensor in network.state_dict().items()
-        }
+        bundle["cnn_state"] = None
+        if not nested or batch.available.any():
+            network = neural.fit_transformer(
+                batch, clinical.fma_ue_after - clinical.fma_ue_before, epochs=epochs,
+                seed=network_seed,
+            )
+            bundle["cnn_state"] = {
+                name: tensor.cpu().numpy() for name, tensor in network.state_dict().items()
+            }
     else:
         design = make_design(response, clinical, "local")
         bundle["joint"] = EndpointRegressor().fit(design[JOINT], clinical.fma_ue_after)
@@ -254,8 +303,8 @@ def fit(args):
     comparisons.to_csv(output / "paired_comparisons.csv", index=False)
     protocol = {
         "endpoint": "fma_ue_after",
-        "primary_model": "cnn_transformer" if use_cnn else "joint_local",
-        "primary_reference": "scales_only",
+        "primary_model": args.architecture.replace("-", "_") if use_cnn else "joint_local",
+        "primary_reference": "cnn_transformer" if nested else "scales_only",
         "metric": "mae",
         "max_session": args.max_session,
         "seed": args.seed,
@@ -271,7 +320,8 @@ def fit(args):
         from stroke_qafusion.window_quality import WINDOWS, WAVEFORM_SAMPLES
 
         protocol["cnn_transformer"] = {
-            "epochs": args.epochs,
+            "epochs": epochs,
+            "network_seed": network_seed,
             "optimizer": "AdamW",
             "learning_rate": neural.LEARNING_RATE,
             "weight_decay": neural.WEIGHT_DECAY,
@@ -292,6 +342,27 @@ def fit(args):
             else pd.DataFrame(columns=neural.ATTENTION_COLUMNS)
         )
         attention.to_csv(output / "heldout_attention.csv", index=False)
+    if nested:
+        pd.DataFrame(selections).to_csv(output / "hybrid_selection.csv", index=False)
+        if hybrid:
+            protocol["signal_inputs"] += ["eeg_alpha_mean", "eeg_beta_mean", "hbo_mean_um"]
+        protocol["cnn_transformer"]["fallback"] = "scales_curve if paired waveforms are unavailable"
+        protocol["hybrid"] = {
+            "inner_selection": setting,
+            "deployed_epochs": epochs,
+            "deployed_cnn_weight": setting["cnn_weight"] if hybrid else 1.0,
+            "epoch_grid": epoch_grid(args.epochs),
+            "cnn_weight_grid": CNN_WEIGHTS,
+            "inner_split_seed": INNER_SPLIT_SEED,
+            "selection": "minimum patient MAE in up to 3 inner patient folds",
+            "tabular_inputs": "baseline FMA, ARAT, f*(1-f) with f=FMA/66, "
+            "mean of two quality-weighted response phases for alpha, beta and HbO",
+            "prediction": "cnn_weight * CNN + (1 - cnn_weight) * physiology ridge" if hybrid
+            else "CNN at the epoch count with minimum inner patient MAE at CNN weight 1",
+            "routing": "use the CNN when paired summaries are unavailable, use the nonlinear "
+            "clinical ridge when paired waveforms are unavailable" if hybrid
+            else "use the nonlinear clinical ridge when paired waveforms are unavailable",
+        }
     (output / "protocol.json").write_text(json.dumps(protocol, indent=2) + "\n", encoding="utf-8")
     joblib.dump(bundle, output / "recovery_model.joblib")
     print(metrics.to_string(index=False, float_format=lambda n: f"{n:.3f}"))
@@ -319,9 +390,14 @@ def read_baselines(path):
 
 def predict(args):
     bundle = joblib.load(args.model)
-    if bundle["version"] not in (1, 2):
+    if bundle["version"] not in (1, 2, 3):
         raise ValueError("不支持该模型文件的版本")
-    use_cnn = bundle["version"] == 2
+    nested = bundle["version"] == 3
+    hybrid = nested and bundle["architecture"] == "cnn-transformer-hybrid"
+    tuned = nested and bundle["architecture"] == "cnn-transformer-tuned"
+    if nested and not (hybrid or tuned):
+        raise ValueError("不支持该版本的 CNN 架构")
+    use_cnn = nested or bundle["version"] == 2
     neural = neural_backend() if use_cnn else None
     if use_cnn:
         attention = pd.DataFrame(columns=neural.ATTENTION_COLUMNS)
@@ -336,8 +412,23 @@ def predict(args):
             include_waveforms=use_cnn,
         )
     result = scales.copy()
-    result["predicted_fma_scales"] = bundle["scales"].predict(scales)
+    if hybrid:
+        fusion = bundle["precision"]
+        weight = bundle["setting"]["cnn_weight"]
+        result["predicted_fma_scales"] = fusion.predict_clinical(scales)
+        result["predicted_fma_cnn"] = np.nan
+        result["predicted_fma_physiology"] = np.nan
+    elif tuned:
+        result["predicted_fma_scales"] = bundle["scales"].predict(
+            PrecisionFusion.clinical_features(scales)
+        )
+    else:
+        result["predicted_fma_scales"] = bundle["scales"].predict(scales)
     result["predicted_fma_joint"] = np.nan
+    result["prediction_source"] = "scales_curve" if nested else "scales_only"
+    signal_source = "cnn_transformer" if use_cnn else "joint_local"
+    if nested:
+        signal_source = bundle["architecture"].replace("-", "_")
     result["joint_status"] = "missing_early_paired_signal"
     if not windows.empty:
         coverage = signal_coverage(windows, scales.index).all(axis=1)
@@ -348,9 +439,23 @@ def predict(args):
             result.loc[coverage, "joint_status"] = "unusable_after_quality_weighting"
             if use_cnn:
                 batch = neural.patient_batch(response, scales.loc[coverage])
-                predicted, attention = neural.predict_transformer(
-                    neural.restore_transformer(bundle["cnn_state"]), batch
-                )
+                predicted = pd.Series(np.nan, index=batch.baseline.index)
+                if bundle["cnn_state"] is not None:
+                    predicted, attention = neural.predict_transformer(
+                        neural.restore_transformer(bundle["cnn_state"]), batch
+                    )
+                if hybrid:
+                    design = make_design(response, scales.loc[coverage], "local")
+                    phys = fusion.predict_physiology(design)
+                    result.loc[predicted.index, "predicted_fma_cnn"] = predicted
+                    result.loc[phys.index, "predicted_fma_physiology"] = phys
+                    result.loc[predicted.dropna().index, "prediction_source"] = (
+                        "cnn_transformer_selected_epochs"
+                    )
+                    if weight < 1:
+                        mixed = phys.notna() & predicted.notna()
+                        result.loc[mixed.index[mixed], "prediction_source"] = signal_source
+                    predicted = fusion.blend(predicted, phys, weight)
                 predicted = predicted.dropna()
             else:
                 design = make_design(response, scales.loc[coverage], "local")
@@ -362,11 +467,8 @@ def predict(args):
                 )
             result.loc[predicted.index, "predicted_fma_joint"] = predicted
             result.loc[predicted.index, "joint_status"] = "predicted"
-    result["prediction_source"] = np.where(
-        result.joint_status.eq("predicted"),
-        "cnn_transformer" if use_cnn else "joint_local",
-        "scales_only",
-    )
+            if not hybrid:
+                result.loc[predicted.index, "prediction_source"] = signal_source
     result["predicted_fma"] = result.predicted_fma_joint.fillna(result.predicted_fma_scales)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     result.to_csv(args.output_dir / "predictions.csv")
@@ -384,13 +486,16 @@ def main():
     train.add_argument("--max-session", type=int, choices=[1, 2], default=2)
     train.add_argument("--seed", type=int, default=42)
     train.add_argument(
-        "--architecture",
-        choices=["cnn-transformer", "ridge"],
-        default="cnn-transformer",
-        help="默认 CNN＋时间质量注意力；ridge 复现原实验",
+        "--network-seed", type=int, help="单独指定网络初始化种子，省略时采用 --seed"
     )
     train.add_argument(
-        "--epochs", type=int, default=20, help="每折固定训练轮数，仅用于 CNN＋Transformer"
+        "--architecture",
+        choices=["cnn-transformer", "cnn-transformer-tuned", "cnn-transformer-hybrid", "ridge"],
+        default="cnn-transformer",
+        help="tuned 按内层患者 MAE 选轮数，hybrid 同时选择生理分支权重",
+    )
+    train.add_argument(
+        "--epochs", type=int, default=20, help="原 CNN 的固定训练轮数，也是两种选参模式的候选基准"
     )
     infer = commands.add_parser("predict", help="仅用早期记录和入组量表预测")
     infer.add_argument("--model", type=Path, required=True)

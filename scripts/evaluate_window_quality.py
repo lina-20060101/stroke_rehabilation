@@ -7,7 +7,7 @@ from zlib import crc32
 import mne
 import numpy as np
 import pandas as pd
-from stroke_qafusion.recovery_prediction import EndpointRegressor
+from stroke_qafusion.recovery_prediction import EEG, FNIRS, SCALES, EndpointRegressor
 
 from prepare_recovery_data import read_clinical, read_manifest
 from stroke_qafusion.window_quality import (
@@ -114,6 +114,12 @@ def patient_features(response, weighting):
             patient.columns = [f"{name}_phase{phase}" for phase in patient.columns]
             columns.append(patient)
     return pd.concat(columns, axis=1)
+
+
+def make_design(response, scales, weighting):
+    signals = patient_features(response, weighting) if not response.empty else pd.DataFrame()
+    signals = signals.reindex(columns=EEG + FNIRS).replace([np.inf, -np.inf], np.nan)
+    return scales[SCALES].astype(float).join(signals, validate="one_to_one")
 
 
 def predict_endpoint(design, clinical, held_out):

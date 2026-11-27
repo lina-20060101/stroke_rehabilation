@@ -1,6 +1,6 @@
 """患者级 CNN＋Transformer 实验的数据组织、训练和预测。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -40,6 +40,15 @@ class PatientBatch:
         eeg = (self.quality[:, :2] > 0).any(dim=1)
         fnirs = (self.quality[:, 2:] > 0).any(dim=1)
         return (self.pool @ torch.stack((eeg, fnirs), dim=1).float() > 0).all(dim=1)
+
+    def clinical_control(self):
+        """保留相同患者和网络，只允许两项入组量表传递患者信息。"""
+        included_trials = self.pool[self.available].sum(dim=0) > 0
+        quality = 0.5 * included_trials[:, None].expand_as(self.quality).float()
+        return replace(
+            self, eeg=torch.zeros_like(self.eeg), fnirs=torch.zeros_like(self.fnirs),
+            quality=quality,
+        )
 
     def inputs(self, prior_mode="local"):
         prior = self.quality
@@ -98,7 +107,7 @@ def patient_batch(response, scales):
     )
 
 
-def fit_transformer(batch, changes, *, epochs, seed, prior_mode="local"):
+def fit_transformer(batch, changes, *, epochs, seed, prior_mode="local", checkpoints=None):
     available = batch.available
     if not available.any():
         raise ValueError("训练患者均缺少质量加权后可用的双模态波形")
@@ -114,7 +123,7 @@ def fit_transformer(batch, changes, *, epochs, seed, prior_mode="local"):
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
         )
-        for _ in range(epochs):
+        for epoch in range(1, epochs + 1):
             optimizer.zero_grad()
             estimated, _, _ = model(*inputs)
             loss = torch.nn.functional.mse_loss(estimated[available], target[available])
@@ -122,11 +131,15 @@ def fit_transformer(batch, changes, *, epochs, seed, prior_mode="local"):
                 raise FloatingPointError("CNN＋Transformer 训练损失出现非有限值")
             loss.backward()
             optimizer.step()
+            if checkpoints and epoch in checkpoints:
+                with torch.no_grad():
+                    checkpoints[epoch](model.eval())
+                model.train()
     return model.eval()
 
 
 @torch.no_grad()
-def predict_transformer(model, batch, *, prior_mode="local"):
+def predict_transformer(model, batch, *, prior_mode="local", collect_attention=True):
     predictions = pd.Series(np.nan, index=batch.baseline.index, dtype=float)
     available = batch.available.numpy()
     if not available.any():
@@ -136,6 +149,8 @@ def predict_transformer(model, batch, *, prior_mode="local"):
     if not np.isfinite(endpoints[available]).all():
         raise FloatingPointError("有效双模态波形的 FMA 预测出现非有限值")
     predictions.loc[available] = np.clip(endpoints[available], 0, 66)
+    if not collect_attention:
+        return predictions, pd.DataFrame(columns=ATTENTION_COLUMNS)
 
     frames = []
     for token, (mod, phase, start, end) in enumerate(TOKEN_WINDOWS):

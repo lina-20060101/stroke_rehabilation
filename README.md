@@ -18,6 +18,24 @@ python scripts/recovery_experiment.py fit --architecture cnn-transformer --manif
 默认的 `fit` 架构是 `cnn-transformer`。`--architecture ridge` 可单独复现原来的岭回归流程。
 分析 session 1 时使用 `--max-session 1`，各次实验分别指定输出目录。
 
+### 按训练患者选择 CNN＋Transformer 的训练轮数
+
+在已有 FIF 清单和量表的环境中运行以下命令。服务器上的清单和量表请使用实际路径。
+
+```powershell
+python scripts/recovery_experiment.py fit --architecture cnn-transformer-tuned --manifest data/processed/recordings.csv --scales D:/Downloads/stroke-dataset-reference/Patients_scales.xlsx --max-session 2 --seed 42 --epochs 20 --output-dir outputs/precision/session2
+```
+
+外层每次留出一位患者。内层把其余患者分成三个组，重新拟合各训练组的质量判别器，按验证患者的末次 FMA-UE 平均绝对误差选择 10、20、40 或 80 轮。`--epochs` 指定这组候选轮数的基准。
+选好后用该外层的全部训练患者重训一次。部署模型在全队列上重新做一次内层选择。`hybrid_selection.csv` 中的 `cnn_only_epochs` 记录每位留出患者对应的选择，`protocol.json` 记录最终模型参数。`predict` 自动识别已保存的架构。
+
+同一实验也比较低维生理分支。它用入组 FMA-UE、ARAT、入组 FMA-UE 占满分比例 (f) 的二次项 `f*(1-f)`，以及两个响应时间窗的 EEG α、β 和 HbO 各自的平均特征预测改善量。岭回归的惩罚固定为 10，缺失值插补和缩放均在训练患者上拟合。
+`--architecture cnn-transformer-hybrid` 同时按内层 MAE 选择训练轮数和 CNN 权重（1、0.75 或 0.5）。表中另列固定各半的融合、单独生理分支、带二次项的量表分支，以及使用相同轮数、将波形和质量设为常量的神经网络量表对照。新模型遇到不可用的双模态波形时回退至带二次项的量表分支。
+
+官方数据截至第 2 次测量有 13 位可评价患者。初始化种子 42 下，原 20 轮 CNN 的 MAE 为 1.210 分，仅选择轮数为 1.120 分，同时选择轮数和融合权重为 1.173 分，固定各半融合为 1.288 分。仅选择轮数相对原 CNN 少错 0.090 分，固定折外预测的患者配对 bootstrap 95% 区间为 −0.267 至 0.455 分。
+固定信号扰动与内层划分，只改变网络初始化（0、1、2、3、42），原 CNN 和仅选择轮数的五次 MAE 均值为 1.318 和 1.253 分，同轮数的神经网络量表对照为 1.189 分。这些比较复用了同一批开发患者，外部患者上的增益仍待验证。
+复现初始化比较时，保持上述命令中的 `--seed 42`，分五次指定 `--network-seed 0`、`1`、`2`、`3`、`42`，每次使用不同的输出目录。
+
 ### CNN 局部判断与时间质量注意力
 
 1. 每次患手目标刺激产生四个波形窗。EEG 取提示后 0.5–1.5、1.5–2.5 秒的对侧感觉运动区电压，
